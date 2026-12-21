@@ -37,8 +37,18 @@ template <typename F> void change(F &&edit) {
 
 struct Panel {
   SafePtrUnity<BSML::ToggleSetting> enabled, hideSong, hideMenu, fog, pulse;
-  SafePtrUnity<BSML::SliderSetting> pulseStrength, limit, lights;
-  SafePtrUnity<BSML::DropdownListSetting> platform;
+  SafePtrUnity<BSML::SliderSetting> pulseStrength, limit, lights, bounce;
+  SafePtrUnity<BSML::DropdownListSetting> platform, quality, aa;
+  SafePtrUnity<BSML::ToggleSetting> flat, bloom;
+
+  static void select(BSML::DropdownListSetting *list, std::string_view wanted) {
+    for (auto value : list->values) {
+      if (StringW(reinterpret_cast<Il2CppString *>(value)) == wanted) {
+        list->set_Value(value);
+        return;
+      }
+    }
+  }
 
   void Refresh() const {
     if (!enabled) return;
@@ -52,15 +62,12 @@ struct Panel {
     if (pulseStrength) pulseStrength->set_Value(s.pulseStrength);
     if (limit) limit->set_Value(s.maxPlatformTriangles / 1000.0f);
     if (lights) lights->set_Value(s.platformLights);
-    if (platform) {
-      std::string_view wanted = s.platform.empty() ? std::string_view("None") : std::string_view(s.platform);
-      for (auto value : platform->values) {
-        if (StringW(reinterpret_cast<Il2CppString *>(value)) == wanted) {
-          platform->set_Value(value);
-          break;
-        }
-      }
-    }
+    if (platform) select(platform.ptr(), s.platform.empty() ? std::string_view("None") : std::string_view(s.platform));
+    if (quality) select(quality.ptr(), voidenv::Tier(s).name);
+    if (flat) flat->set_Value(s.flatShading);
+    if (bounce) bounce->set_Value(s.lightBounce);
+    if (bloom) bloom->set_Value(s.gameBloom);
+    if (aa) select(aa.ptr(), voidenv::kAntiAliasNames[s.antiAliasing]);
     refreshing = false;
   }
 };
@@ -129,6 +136,34 @@ void buildPanel(UnityEngine::Transform *parent) {
       if (!x.platform.empty()) x.lastPlatform = x.platform;
     });
   });
+  static std::vector<std::string_view> tiers;
+  tiers.clear();
+  for (auto &t : voidenv::kQualityTiers) tiers.emplace_back(t.name);
+  auto quality = BSML::Lite::CreateDropdown(parent, "Platform quality (next song)", voidenv::Tier(s).name, tiers,
+                                            [](StringW v) {
+                                              for (int q = 0; q < 4; q++) {
+                                                if (v != voidenv::kQualityTiers[q].name) continue;
+                                                change([q](Settings &x) {
+                                                  x.quality = q;
+                                                  x.maxPlatformTriangles = voidenv::kQualityTiers[q].triangles;
+                                                });
+                                              }
+                                              refreshAll();
+                                            });
+  auto flat = BSML::Lite::CreateToggle(parent, "Flat platform shading", s.flatShading, [](bool v) {
+    change([v](Settings &x) { x.flatShading = v; });
+  });
+  auto bloom = BSML::Lite::CreateToggle(parent, "Game bloom in songs (heavy)", s.gameBloom, [](bool v) {
+    change([v](Settings &x) { x.gameBloom = v; });
+  });
+  static std::vector<std::string_view> aaNames(std::begin(voidenv::kAntiAliasNames), std::end(voidenv::kAntiAliasNames));
+  auto aa = BSML::Lite::CreateDropdown(parent, "Anti-aliasing in songs", voidenv::kAntiAliasNames[s.antiAliasing], aaNames, [](StringW v) {
+    for (int i = 0; i < 4; i++) {
+      if (v == voidenv::kAntiAliasNames[i]) change([i](Settings &x) { x.antiAliasing = i; });
+    }
+  });
+  auto bounce = BSML::Lite::CreateSliderSetting(parent, "Light bounce on platform (next song)", 0.05f, s.lightBounce, 0.0f, 1.0f,
+                                                [](float v) { change([v](Settings &x) { x.lightBounce = v; }); });
   auto lights = BSML::Lite::CreateSliderSetting(parent, "Platform light brightness", 0.05f, s.platformLights, 0.05f,
                                                 1.0f, [](float v) { change([v](Settings &x) { x.platformLights = v; }); });
   auto limit = BSML::Lite::CreateSliderSetting(parent, "Platform triangle limit (thousands)", 25.0f,
@@ -136,7 +171,7 @@ void buildPanel(UnityEngine::Transform *parent) {
                                                  change([v](Settings &x) { x.maxPlatformTriangles = (int)v * 1000; });
                                                });
   std::erase_if(panels, [](const Panel &p) { return !p.enabled; });
-  panels.push_back(Panel{enabled, hideSong, hideMenu, fog, pulse, pulseStrength, limit, lights, platform});
+  panels.push_back(Panel{enabled, hideSong, hideMenu, fog, pulse, pulseStrength, limit, lights, bounce, platform, quality, aa, flat, bloom});
 }
 
 void viewControllerDidActivate(HMUI::ViewController *self, bool firstActivation, bool, bool) {

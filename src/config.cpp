@@ -33,13 +33,19 @@ void LoadConfig(const modloader::ModInfo &info) {
       s.maxPlatformTriangles = doc["maxPlatformTriangles"].GetInt();
     if (doc.HasMember("platformLights") && doc["platformLights"].IsNumber())
       s.platformLights = doc["platformLights"].GetFloat();
+    if (doc.HasMember("quality") && doc["quality"].IsInt()) s.quality = doc["quality"].GetInt();
+    boolean("flatShading", s.flatShading);
+    if (doc.HasMember("lightBounce") && doc["lightBounce"].IsNumber()) s.lightBounce = doc["lightBounce"].GetFloat();
+    boolean("gameBloom", s.gameBloom);
+    if (doc.HasMember("antiAliasing") && doc["antiAliasing"].IsInt()) s.antiAliasing = doc["antiAliasing"].GetInt();
   }
   CurrentSettings().Set(s);
   SaveConfig();
   const Settings &c = CurrentSettings().Get();
   PaperLogger.info("settings: enabled={} hideEnvironment={} hideMenuEnvironment={} distanceFog={} pulse={} "
-                   "pulseStrength={} platform={} maxPlatformTriangles={}",
-                   c.enabled, c.hideEnvironment, c.hideMenuEnvironment, c.distanceFog, c.pulse, c.pulseStrength, c.platform, c.maxPlatformTriangles);
+                   "pulseStrength={} platform={} maxPlatformTriangles={} quality={} flatShading={}",
+                   c.enabled, c.hideEnvironment, c.hideMenuEnvironment, c.distanceFog, c.pulse, c.pulseStrength, c.platform,
+                   c.maxPlatformTriangles, Tier(c).name, c.flatShading);
 }
 
 void SaveConfig() {
@@ -58,6 +64,11 @@ void SaveConfig() {
   doc.AddMember("lastPlatform", rapidjson::Value(s.lastPlatform.c_str(), alloc).Move(), alloc);
   doc.AddMember("maxPlatformTriangles", s.maxPlatformTriangles, alloc);
   doc.AddMember("platformLights", s.platformLights, alloc);
+  doc.AddMember("quality", s.quality, alloc);
+  doc.AddMember("flatShading", s.flatShading, alloc);
+  doc.AddMember("lightBounce", s.lightBounce, alloc);
+  doc.AddMember("gameBloom", s.gameBloom, alloc);
+  doc.AddMember("antiAliasing", s.antiAliasing, alloc);
   config->Write();
 }
 

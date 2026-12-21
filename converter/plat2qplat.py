@@ -4,10 +4,12 @@
 Usage: plat2qplat.py input.plat [output.qplat] [--budget N] [--max-texture N] [--no-merge] [--no-decimate]
 """
 from __future__ import annotations
+import bisect
 import io
 import json
 import math
 import struct
+import zlib
 from pathlib import Path
 import numpy as np
 import UnityPy
@@ -130,6 +132,270 @@ def saved_props(tt: dict) -> tuple[dict, dict, dict]:
         return out
     return (as_dict(props.get('m_TexEnvs')), as_dict(props.get('m_Floats')), as_dict(props.get('m_Colors')))
 
+def curve_keys(c) -> list:
+    return (c or {}).get('m_Curve') or []
+
+def curve_at(c, t: float) -> float:
+    keys = curve_keys(c)
+    if not keys:
+        return 1.0
+    if t <= keys[0]['time']:
+        return float(keys[0]['value'])
+    for a, b in zip(keys, keys[1:]):
+        if t <= b['time']:
+            span = b['time'] - a['time']
+            f = (t - a['time']) / span if span > 0 else 0.0
+            return float(a['value'] + (b['value'] - a['value']) * f)
+    return float(keys[-1]['value'])
+
+def curve_mean(c) -> float:
+    keys = curve_keys(c)
+    return sum((curve_at(c, i / 8) for i in range(9))) / 9 if keys else 1.0
+
+def minmax(c, default: float = 0.0) -> list[float]:
+    if not isinstance(c, dict):
+        return [default, default]
+    s = float(c.get('scalar', default))
+    state = c.get('minMaxState', 0)
+    if state == 3:
+        return sorted([float(c.get('minScalar', s)), s])
+    if state == 1:
+        v = s * curve_mean(c.get('maxCurve'))
+        return [v, v]
+    if state == 2:
+        return sorted([s * curve_mean(c.get('minCurve')), s * curve_mean(c.get('maxCurve'))])
+    return [s, s]
+
+def gradient_at(g: dict, t: float) -> list[float]:
+    def sample(times, values):
+        if t <= times[0]:
+            return values[0]
+        for (ta, va), (tb, vb) in zip(zip(times, values), zip(times[1:], values[1:])):
+            if t <= tb:
+                f = (t - ta) / (tb - ta) if tb > ta else 0.0
+                return va + (vb - va) * f
+        return values[-1]
+    nc, na = (max(1, g.get('m_NumColorKeys', 2)), max(1, g.get('m_NumAlphaKeys', 2)))
+    keys = [g.get(f'key{i}', {}) for i in range(8)]
+    ct = [g.get(f'ctime{i}', 0) / 65535 for i in range(nc)]
+    at = [g.get(f'atime{i}', 0) / 65535 for i in range(na)]
+    rgb = [sample(ct, [float(keys[i].get(ch, 1.0)) for i in range(nc)]) for ch in 'rgb']
+    return rgb + [sample(at, [float(keys[i].get('a', 1.0)) for i in range(na)])]
+
+def minmax_color(g) -> list[list[float]]:
+    if not isinstance(g, dict):
+        return [[1.0] * 4, [1.0] * 4]
+    state = g.get('minMaxState', 0)
+    if state == 1:
+        c = gradient_at(g.get('maxGradient', {}), 0.0)
+        return [c, c]
+    if state == 2:
+        return [color(g.get('minColor')), color(g.get('maxColor'))]
+    if state == 3:
+        return [gradient_at(g.get('minGradient', {}), 0.0), gradient_at(g.get('maxGradient', {}), 0.0)]
+    if state == 4:
+        return [gradient_at(g.get('maxGradient', {}), 0.0), gradient_at(g.get('maxGradient', {}), 1.0)]
+    c = color(g.get('maxColor'))
+    return [c, c]
+
+LIFE_SAMPLES = 5
+
+def color_over_life(g) -> list[list[float]] | None:
+    if not isinstance(g, dict):
+        return None
+    state = g.get('minMaxState', 0)
+    if state in (1, 3):
+        grads = [g.get('maxGradient', {})] if state == 1 else [g.get('minGradient', {}), g.get('maxGradient', {})]
+        out = []
+        for i in range(LIFE_SAMPLES):
+            t = i / (LIFE_SAMPLES - 1)
+            cs = [gradient_at(gr, t) for gr in grads]
+            out.append([sum((c[k] for c in cs)) / len(cs) for k in range(4)])
+        return out
+    lo, hi = minmax_color(g)
+    c = [(a + b) / 2 for a, b in zip(lo, hi)]
+    return None if c == [1.0, 1.0, 1.0, 1.0] else [c] * LIFE_SAMPLES
+
+def size_over_life(c) -> list[float] | None:
+    if not isinstance(c, dict) or c.get('minMaxState', 0) not in (1, 2):
+        return None
+    s = float(c.get('scalar', 1.0))
+    curves = [c.get('maxCurve')] if c['minMaxState'] == 1 else [c.get('minCurve'), c.get('maxCurve')]
+    return [s * sum((curve_at(cv, i / (LIFE_SAMPLES - 1)) for cv in curves)) / len(curves) for i in range(LIFE_SAMPLES)]
+
+def qmul(a, b) -> list[float]:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz]
+
+def euler_quat(e) -> list[float]:
+    hx, hy, hz = (math.radians(float((e or {}).get(k, 0.0))) / 2 for k in 'xyz')
+    qx = [math.sin(hx), 0.0, 0.0, math.cos(hx)]
+    qy = [0.0, math.sin(hy), 0.0, math.cos(hy)]
+    qz = [0.0, 0.0, math.sin(hz), math.cos(hz)]
+    return qmul(qmul(qy, qx), qz)
+
+def vec(v, default: float = 0.0) -> list[float]:
+    return [float((v or {}).get(k, default)) for k in 'xyz']
+
+def soft_dot():
+    from PIL import Image
+    n = 64
+    img = Image.new('RGBA', (n, n))
+    px = img.load()
+    for y in range(n):
+        for x in range(n):
+            d = math.hypot((x + 0.5) / n * 2 - 1, (y + 0.5) / n * 2 - 1)
+            a = max(0.0, 1.0 - d) ** 2
+            px[x, y] = (255, 255, 255, int(a * 255))
+    return img
+
+ANIM_FPS = 30
+MAX_ANIM_SECONDS = 120
+IS_ACTIVE = zlib.crc32(b'm_IsActive')
+ENABLED = zlib.crc32(b'm_Enabled')
+TRANSFORM_DIMS = {1: 3, 2: 4, 3: 3, 4: 3}
+
+def euler_quat_v(v) -> list[float]:
+    return euler_quat({'x': v[0], 'y': v[1], 'z': v[2]})
+
+class MuscleSampler:
+
+    def __init__(self, tt: dict) -> None:
+        mc = tt.get('m_MuscleClip', {})
+        clip = mc.get('m_Clip', {}).get('data', {})
+        sc, dc, cc = (clip.get('m_StreamedClip', {}), clip.get('m_DenseClip', {}), clip.get('m_ConstantClip', {}))
+        self.ns = int(sc.get('curveCount', 0))
+        self.curves: dict[int, tuple[list[float], list]] = {}
+        words = sc.get('data') or []
+        raw = struct.pack(f'<{len(words)}I', *words)
+        pos = 0
+        while pos + 8 <= len(raw):
+            t, n = struct.unpack_from('<fI', raw, pos)
+            pos += 8
+            for _ in range(n):
+                idx = struct.unpack_from('<i', raw, pos)[0]
+                co = struct.unpack_from('<4f', raw, pos + 4)
+                pos += 20
+                times, keys = self.curves.setdefault(idx, ([], []))
+                times.append(t)
+                keys.append(co)
+        self.nd = int(dc.get('m_CurveCount', 0))
+        self.dense = dc.get('m_SampleArray') or []
+        self.dense_frames = int(dc.get('m_FrameCount', 0))
+        self.dense_rate = float(dc.get('m_SampleRate', 30.0)) or 30.0
+        self.dense_begin = float(dc.get('m_BeginTime', 0.0))
+        self.const = clip.get('m_ConstantClip', {}).get('data') or []
+        self.start = float(mc.get('m_StartTime', 0.0))
+        self.stop = float(mc.get('m_StopTime', 0.0))
+        self.loop = bool(mc.get('m_LoopTime', True))
+
+    def value(self, i: int, t: float) -> float:
+        if i < self.ns:
+            if i not in self.curves:
+                return 0.0
+            times, keys = self.curves[i]
+            k = max(0, bisect.bisect_right(times, t) - 1)
+            c = keys[k]
+            dt = 0.0 if times[k] < -1e30 else t - times[k]
+            return ((c[0] * dt + c[1]) * dt + c[2]) * dt + c[3]
+        i -= self.ns
+        if i < self.nd:
+            if self.dense_frames <= 0:
+                return 0.0
+            f = (t - self.dense_begin) * self.dense_rate
+            f0 = min(max(int(math.floor(f)), 0), self.dense_frames - 1)
+            f1 = min(f0 + 1, self.dense_frames - 1)
+            a = f - f0 if f1 > f0 else 0.0
+            v0, v1 = (self.dense[f0 * self.nd + i], self.dense[f1 * self.nd + i])
+            return v0 + (v1 - v0) * min(max(a, 0.0), 1.0)
+        i -= self.nd
+        return float(self.const[i]) if i < len(self.const) else 0.0
+
+def hermite(keys: list, t: float, comps: str) -> list[float]:
+    if not keys:
+        return [0.0] * len(comps)
+    def get(v, c):
+        return float(v.get(c, 0.0)) if isinstance(v, dict) else float(v)
+    if t <= keys[0]['time']:
+        return [get(keys[0]['value'], c) for c in comps]
+    for a, b in zip(keys, keys[1:]):
+        if t > b['time']:
+            continue
+        dt = b['time'] - a['time']
+        if dt <= 0:
+            return [get(b['value'], c) for c in comps]
+        u = (t - a['time']) / dt
+        u2, u3 = (u * u, u * u * u)
+        out = []
+        for c in comps:
+            p0, p1 = (get(a['value'], c), get(b['value'], c))
+            m0, m1 = (get(a.get('outSlope', 0.0), c), get(b.get('inSlope', 0.0), c))
+            if not (math.isfinite(m0) and math.isfinite(m1)):
+                out.append(p0)
+                continue
+            out.append((2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * dt * m0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * dt * m1)
+        return out
+    return [get(keys[-1]['value'], c) for c in comps]
+
+def reduce_keys(arr, kind: str) -> np.ndarray:
+    n = len(arr)
+    if n <= 2:
+        return np.arange(n)
+    if kind in ('active', 'renderer'):
+        changed = np.flatnonzero(np.any(arr[1:] != arr[:-1], axis=1)) + 1
+        return np.unique(np.concatenate(([0], changed, [n - 1])))
+    tol = {'rot': 0.5, 'pos': 0.002, 'scale': 0.002}[kind]
+    keep = [0]
+    i = 0
+    while i < n - 1:
+        lo, hi = (i + 1, n - 1)
+        step = 2
+        best = i + 1
+        while True:
+            j = min(i + step, hi)
+            t = ((np.arange(i + 1, j) - i) / (j - i))[:, None]
+            mid = arr[i] + (arr[j] - arr[i]) * t
+            if kind == 'rot':
+                mid = mid / np.linalg.norm(mid, axis=1, keepdims=True)
+                err = 2 * np.degrees(np.arccos(np.clip(np.abs(np.sum(mid * arr[i + 1:j], axis=1)), 0, 1))) if j > i + 1 else np.zeros(1)
+            else:
+                err = np.linalg.norm(mid - arr[i + 1:j], axis=1) if j > i + 1 else np.zeros(1)
+            if err.max() > tol:
+                break
+            best = j
+            if j == hi:
+                break
+            step *= 2
+        lo2, hi2 = (best, min(i + step, hi))
+        while hi2 - lo2 > 1:
+            j = (lo2 + hi2) // 2
+            t = ((np.arange(i + 1, j) - i) / (j - i))[:, None]
+            mid = arr[i] + (arr[j] - arr[i]) * t
+            if kind == 'rot':
+                mid = mid / np.linalg.norm(mid, axis=1, keepdims=True)
+                err = 2 * np.degrees(np.arccos(np.clip(np.abs(np.sum(mid * arr[i + 1:j], axis=1)), 0, 1)))
+            else:
+                err = np.linalg.norm(mid - arr[i + 1:j], axis=1)
+            if err.max() > tol:
+                hi2 = j
+            else:
+                lo2 = j
+        i = max(lo2, i + 1)
+        keep.append(i)
+    return np.array(keep)
+
+def compact(values, kind: str) -> tuple[np.ndarray, np.ndarray]:
+    a = np.asarray(values, dtype=np.float32)
+    if len(a) > 1 and np.allclose(a, a[0], atol=1e-5):
+        return (a[:1], np.zeros(1, np.int64))
+    if kind == 'rot':
+        for i in range(1, len(a)):
+            if np.dot(a[i], a[i - 1]) < 0:
+                a[i] = -a[i]
+    keys = reduce_keys(a, kind)
+    return (a[keys], keys)
+
 class Converter:
 
     def __init__(self, path: Path) -> None:
@@ -146,6 +412,12 @@ class Converter:
         self.object_index: dict[int, int] = {}
         self.warnings: list[str] = []
         self.shaders_seen: set[str] = set()
+        self.dot_texture = -1
+        self.particle_systems = 0
+        self.mirrors = 0
+        self.song_events: list = []
+        self.animators: list = []
+        self.bones: set[int] = set()
 
     def obj(self, pptr):
         if pptr is None:
@@ -257,9 +529,31 @@ class Converter:
             entry['c'] = np.array([v[:4] for v in h.m_Colors], np.float32)
         for tri in h.get_triangles():
             entry['subs'].append(np.array([i for t in tri for i in t], np.int64))
+        bind = getattr(m, 'm_BindPose', None) or []
+        if bind and h.m_BoneWeights and h.m_BoneIndices and len(h.m_BoneWeights) == n and len(h.m_BoneIndices) == n:
+            entry['bw'] = np.array([(list(w) + [0.0] * 4)[:4] for w in h.m_BoneWeights], np.float32)
+            entry['bi'] = np.array([(list(b) + [0] * 4)[:4] for b in h.m_BoneIndices], np.int32)
+            entry['bind'] = np.array([[getattr(bp, f'e{r}{c}') for r in range(4) for c in range(4)] for bp in bind], np.float32)
         self.meshes.append(entry)
         self.mesh_index[o.path_id] = len(self.meshes) - 1
         return self.mesh_index[o.path_id]
+
+    def probuilder_mesh(self, tt: dict, name: str) -> int:
+        pos = tt.get('m_Positions') or []
+        n = len(pos)
+        if n == 0:
+            return -1
+        groups: dict[int, list[int]] = {}
+        for f in tt.get('m_Faces') or []:
+            idx = [i for i in f.get('m_Indexes') or [] if 0 <= i < n]
+            groups.setdefault(int(f.get('m_SubmeshIndex', 0)), []).extend(idx[:len(idx) // 3 * 3])
+        if not any(groups.values()):
+            return -1
+        uv = tt.get('m_Textures0') or []
+        cols = tt.get('m_Colors') or []
+        entry = {'name': f'{name} (probuilder)', 'v': np.array([[p['x'], p['y'], p['z']] for p in pos], np.float32), 'n': None, 'uv': np.array([[t['x'], t['y']] for t in uv], np.float32) if len(uv) == n else None, 'c': np.array([[c['r'], c['g'], c['b'], c['a']] for c in cols], np.float32) if len(cols) == n else None, 'subs': [np.array(groups.get(k, []), np.int64) for k in range(max(groups) + 1)]}
+        self.meshes.append(entry)
+        return len(self.meshes) - 1
 
     def add_object(self, go_obj, parent: int) -> int:
         if go_obj.path_id in self.object_index:
@@ -267,7 +561,7 @@ class Converter:
         go = go_obj.read_typetree()
         idx = len(self.objects)
         self.object_index[go_obj.path_id] = idx
-        entry: dict = {'name': go.get('m_Name', ''), 'parent': parent, 'active': bool(go.get('m_IsActive', 1)), 'layer': go.get('m_Layer', 0)}
+        entry: dict = {'name': go.get('m_Name', ''), 'parent': parent, 'active': bool(go.get('m_IsActive', 1)), 'layer': go.get('m_Layer', 0), '_go': go_obj.path_id}
         self.objects.append(entry)
         transform = None
         comps = []
@@ -277,6 +571,7 @@ class Converter:
             if co is not None:
                 comps.append(co)
         mono_later = []
+        particle_tt = particle_renderer_tt = None
         for co in comps:
             t = co.type.name
             if t in ('Transform', 'RectTransform'):
@@ -289,18 +584,48 @@ class Converter:
                 entry['rendererEnabled'] = bool(rt.get('m_Enabled', 1))
             elif t == 'SkinnedMeshRenderer':
                 rt = co.read_typetree()
+                bone_gos = []
+                for b in rt.get('m_Bones') or []:
+                    bt = self.obj(b)
+                    try:
+                        bone_gos.append(bt.read_typetree()['m_GameObject']['m_PathID'] if bt is not None else None)
+                    except Exception:
+                        bone_gos.append(None)
+                self.bones.update((g for g in bone_gos if g))
+                root = self.obj(rt.get('m_RootBone'))
+                try:
+                    root_go = root.read_typetree()['m_GameObject']['m_PathID'] if root is not None else None
+                except Exception:
+                    root_go = None
                 entry['mesh'] = self.mesh(rt.get('m_Mesh'))
                 entry['materials'] = [self.material(p) for p in rt.get('m_Materials', [])]
-                self.warnings.append(f"{entry['name']}: skinned mesh drawn in bind pose")
+                entry['rendererEnabled'] = bool(rt.get('m_Enabled', 1))
+                if entry['mesh'] >= 0 and 'bw' in self.meshes[entry['mesh']]:
+                    entry['_skin'] = (bone_gos, root_go)
+                else:
+                    self.warnings.append(f"{entry['name']}: skinned mesh drawn in bind pose")
             elif t == 'MonoBehaviour':
                 mono_later.append(co)
-            elif t in ('Light', 'ParticleSystem', 'ParticleSystemRenderer', 'Animator', 'Animation', 'AudioSource', 'LineRenderer', 'TrailRenderer', 'SpriteRenderer'):
+            elif t == 'ParticleSystem':
+                particle_tt = co.read_typetree()
+            elif t == 'ParticleSystemRenderer':
+                particle_renderer_tt = co.read_typetree()
+            elif t in ('Animator', 'Animation'):
+                self.animators.append((idx, t, co))
+            elif t in ('Light', 'AudioSource', 'LineRenderer', 'TrailRenderer', 'SpriteRenderer'):
                 self.warnings.append(f"{entry['name']}: {t} not supported yet")
+        mats = entry.get('materials') or []
+        if mats and all((0 <= m < len(self.materials) and any((w in self.materials[m].get('shader', '').lower() for w in ('skybox', 'raymarch'))) for m in mats)):
+            entry.pop('mesh', None)
+            entry.pop('materials', None)
+            self.warnings.append(f"{entry['name']}: pc only sky shader skipped")
         if transform is not None:
             p, r, s = (transform['m_LocalPosition'], transform['m_LocalRotation'], transform['m_LocalScale'])
             entry['pos'] = [p['x'], p['y'], p['z']]
             entry['rot'] = [r['x'], r['y'], r['z'], r['w']]
             entry['scale'] = [s['x'], s['y'], s['z']]
+        if particle_tt is not None:
+            self.add_particles(entry, particle_tt, particle_renderer_tt)
         for co in mono_later:
             self.add_behaviour(entry, co)
         if transform is not None:
@@ -312,6 +637,249 @@ class Converter:
                 if cgo is not None:
                     self.add_object(cgo, idx)
         return idx
+
+    def particle_texture(self, renderer_tt: dict | None, uv: dict | None) -> tuple[int, bool, list[float]]:
+        tex, additive, tint = (-1, True, [1.0, 1.0, 1.0, 1.0])
+        mats = (renderer_tt or {}).get('m_Materials') or []
+        mo = self.obj(mats[0]) if mats else None
+        if mo is not None:
+            mt = mo.read_typetree()
+            texs, flts, cols = saved_props(mt)
+            for key in ('_MainTex', '_BaseMap', '_TintTexture', '_Tex'):
+                if key in texs:
+                    tex = self.texture(texs[key].get('m_Texture') if isinstance(texs[key], dict) else None)
+                    if tex >= 0:
+                        break
+            c = cols.get('_TintColor') or cols.get('_Color') or cols.get('_BaseColor')
+            if c is not None:
+                tint = color(c)
+                if '_TintColor' in cols:
+                    tint = [min(1.0, v * 2) for v in tint[:3]] + [min(1.0, tint[3] * 2)]
+            sh = self.obj(mt.get('m_Shader'))
+            name = ''
+            if sh is not None:
+                try:
+                    pf = getattr(sh.read(), 'm_ParsedForm', None)
+                    name = pf.m_Name if pf is not None else ''
+                except Exception:
+                    pass
+            self.shaders_seen.add(name)
+            low = name.lower()
+            additive = 'add' in low or 'glow' in low or not ('alpha' in low or 'blend' in low or 'transparent' in low)
+        if tex >= 0 and uv and uv.get('enabled') and uv.get('mode', 0) == 0:
+            tx, ty = (max(1, int(uv.get('tilesX', 1))), max(1, int(uv.get('tilesY', 1))))
+            if tx > 1 or ty > 1:
+                img = self.textures[tex]['image']
+                w, h = (img.width // tx, img.height // ty)
+                self.textures.append({'name': self.textures[tex]['name'] + ' tile', 'image': img.crop((0, 0, w, h))})
+                tex = len(self.textures) - 1
+        if tex < 0:
+            if self.dot_texture < 0:
+                self.textures.append({'name': 'soft dot', 'image': soft_dot()})
+                self.dot_texture = len(self.textures) - 1
+            tex = self.dot_texture
+        return (tex, additive, tint)
+
+    def pick_clip(self, kind: str, tt: dict) -> tuple[dict | None, float]:
+        if kind == 'Animation':
+            if not tt.get('m_Enabled', 1) or not tt.get('m_PlayAutomatically', 1):
+                return (None, 1.0)
+            co = self.obj(tt.get('m_Animation'))
+            return (co.read_typetree() if co is not None else None, 1.0)
+        if not tt.get('m_Enabled', 1):
+            return (None, 1.0)
+        ctrl = self.obj(tt.get('m_Controller'))
+        if ctrl is None:
+            return (None, 1.0)
+        ct = ctrl.read_typetree()
+        if ctrl.type.name == 'AnimatorOverrideController':
+            base = self.obj(ct.get('m_Controller'))
+            if base is None:
+                return (None, 1.0)
+            ct = base.read_typetree()
+        clips = ct.get('m_AnimationClips') or []
+        if not clips:
+            return (None, 1.0)
+        index, speed = (0, 1.0)
+        try:
+            sm = ct['m_Controller']['m_StateMachineArray'][0]['data']
+            state = sm['m_StateConstantArray'][sm['m_DefaultState']]['data']
+            speed = float(state.get('m_Speed', 1.0))
+            index = state['m_BlendTreeConstantArray'][0]['data']['m_NodeArray'][0]['data']['m_ClipID']
+        except (KeyError, IndexError, TypeError):
+            pass
+        co = self.obj(clips[index] if 0 <= index < len(clips) else clips[0])
+        return (co.read_typetree() if co is not None else None, speed)
+
+    def path_map(self, root: int) -> dict:
+        children: dict[int, list[int]] = {}
+        for i, o in enumerate(self.objects):
+            children.setdefault(o['parent'], []).append(i)
+        out = {'': root}
+        stack = [(root, '')]
+        while stack:
+            i, path = stack.pop()
+            for c in children.get(i, []):
+                p = f"{path}/{self.objects[c]['name']}" if path else self.objects[c]['name']
+                out.setdefault(p, c)
+                stack.append((c, p))
+        return out
+
+    def sample_clip(self, clip: dict, paths: dict) -> tuple[list[dict], float, bool]:
+        hashes = {zlib.crc32(p.encode('utf-8')): i for p, i in paths.items()}
+        channels: dict[int, dict] = {}
+        if clip.get('m_Legacy') and not (clip.get('m_MuscleClip') or {}).get('m_Clip', {}).get('data', {}).get('m_StreamedClip', {}).get('curveCount'):
+            curves = []
+            for key, kind, comps in (('m_PositionCurves', 'pos', 'xyz'), ('m_RotationCurves', 'rot', 'xyzw'), ('m_EulerCurves', 'euler', 'xyz'), ('m_ScaleCurves', 'scale', 'xyz')):
+                for c in clip.get(key) or []:
+                    target = paths.get(c.get('path', ''))
+                    keys = (c.get('curve') or {}).get('m_Curve') or []
+                    if target is not None and keys:
+                        curves.append((target, kind, comps, keys))
+            for c in clip.get('m_FloatCurves') or []:
+                attr = c.get('attribute', '')
+                kind = {'m_IsActive': 'active', 'm_Enabled': 'renderer'}.get(attr)
+                target = paths.get(c.get('path', ''))
+                keys = (c.get('curve') or {}).get('m_Curve') or []
+                if kind and target is not None and keys:
+                    curves.append((target, kind, 'v', keys))
+            length = max((k[-1]['time'] for _, _, _, k in curves), default=0.0)
+            loop = clip.get('m_WrapMode', 0) in (0, 2)
+            sample = lambda t, curve: hermite(curve[3], t, curve[2])
+            todo = [(target, kind, curve) for curve in curves for target, kind in [(curve[0], curve[1])]]
+            start = 0.0
+        else:
+            ms = MuscleSampler(clip)
+            start, length, loop = (ms.start, max(0.0, ms.stop - ms.start), ms.loop)
+            todo = []
+            ci = 0
+            for b in (clip.get('m_ClipBindingConstant') or {}).get('genericBindings') or []:
+                if b.get('isPPtrCurve'):
+                    continue
+                tid, attr = (b.get('typeID'), b.get('attribute'))
+                dim = TRANSFORM_DIMS.get(attr, 1) if tid == 4 else 1
+                target = hashes.get(b.get('path'))
+                kind = None
+                if tid == 4:
+                    kind = {1: 'pos', 2: 'rot', 3: 'scale', 4: 'euler'}.get(attr)
+                elif tid == 1 and attr == IS_ACTIVE:
+                    kind = 'active'
+                elif tid in (23, 137) and attr == ENABLED:
+                    kind = 'renderer'
+                if kind and target is not None:
+                    todo.append((target, kind, list(range(ci, ci + dim))))
+                ci += dim
+            sample = lambda t, idxs: [ms.value(i, t) for i in idxs]
+        length = min(length, MAX_ANIM_SECONDS)
+        frames = max(2, int(math.ceil(length * ANIM_FPS)) + 1)
+        times = [start + min(length, f / ANIM_FPS) for f in range(frames)]
+        for target, kind, ref in todo:
+            values = [sample(t, ref) for t in times]
+            ch = channels.setdefault(target, {})
+            if kind == 'euler':
+                kind, values = ('rot', [euler_quat_v(v) for v in values])
+            elif kind == 'rot':
+                values = [list(np.asarray(v) / max(1e-8, float(np.linalg.norm(v)))) for v in values]
+            elif kind in ('active', 'renderer'):
+                values = [[1.0 if v[0] > 0.5 else 0.0] for v in values]
+            ch[kind] = compact(values, kind)
+        tracks = [{'object': target, **ch} for target, ch in channels.items()]
+        return (tracks, length, loop)
+
+    def resolve_animations(self) -> list[dict]:
+        out = []
+        for idx, kind, co in self.animators:
+            try:
+                clip, speed = self.pick_clip(kind, co.read_typetree())
+            except Exception as e:
+                self.warnings.append(f"{self.objects[idx]['name']}: animation unreadable ({e})")
+                continue
+            if clip is None:
+                continue
+            tracks, length, loop = self.sample_clip(clip, self.path_map(idx))
+            if not tracks or length <= 0:
+                continue
+            out.append({'object': idx, 'clip': clip.get('m_Name', ''), 'length': float(length), 'loop': bool(loop), 'speed': float(speed), 'fps': ANIM_FPS, 'tracks': tracks})
+        return out
+
+    def add_particles(self, entry: dict, ps: dict, renderer_tt: dict | None) -> None:
+        if renderer_tt is not None and not renderer_tt.get('m_Enabled', 1):
+            return
+        init = ps.get('InitialModule', {})
+        shape = ps.get('ShapeModule', {})
+        emission = ps.get('EmissionModule', {})
+        radius = shape.get('radius', 1.0)
+        arc = shape.get('arc', 360.0)
+        out = {
+            'duration': float(ps.get('lengthInSec', 5.0)),
+            'loop': bool(ps.get('looping', True)),
+            'prewarm': bool(ps.get('prewarm', False)),
+            'speed': float(ps.get('simulationSpeed', 1.0)),
+            'world': ps.get('moveWithTransform', 0) == 1,
+            'lifetime': minmax(init.get('startLifetime'), 5.0),
+            'startSpeed': minmax(init.get('startSpeed'), 5.0),
+            'size': minmax(init.get('startSize'), 1.0),
+            'rotation': minmax(init.get('startRotation'), 0.0),
+            'color': minmax_color(init.get('startColor')),
+            'gravity': sum(minmax(init.get('gravityModifier'), 0.0)) / 2,
+            'max': int(init.get('maxNumParticles', 1000)),
+            'rate': sum(minmax(emission.get('rateOverTime'), 10.0)) / 2 if emission.get('enabled', True) else 0.0,
+            'bursts': [],
+            'shape': {
+                'type': int(shape.get('type', 4)) if shape.get('enabled', True) else -1,
+                'angle': float(shape.get('angle', 25.0)),
+                'radius': float(radius.get('value', 1.0) if isinstance(radius, dict) else radius),
+                'thickness': float(shape.get('radiusThickness', 1.0)),
+                'arc': float(arc.get('value', 360.0) if isinstance(arc, dict) else arc),
+                'length': float(shape.get('length', 5.0)),
+                'donut': float(shape.get('donutRadius', 0.2)),
+                'pos': vec(shape.get('m_Position')),
+                'rot': euler_quat(shape.get('m_Rotation')),
+                'scale': vec(shape.get('m_Scale'), 1.0),
+                'randomDir': float(shape.get('randomDirectionAmount', 0.0)),
+                'sphericalDir': float(shape.get('sphericalDirectionAmount', 0.0)),
+            },
+        }
+        if emission.get('enabled', True):
+            for b in emission.get('m_Bursts') or []:
+                count = b.get('countCurve')
+                n = sum(minmax(count, 0.0)) / 2 if count is not None else (b.get('minCount', 0) + b.get('maxCount', 0)) / 2
+                out['bursts'].append({'time': float(b.get('time', 0.0)), 'count': float(n), 'cycles': int(b.get('cycleCount', 1)), 'interval': float(b.get('repeatInterval', 0.01)), 'probability': float(b.get('probability', 1.0))})
+        vel = ps.get('VelocityModule', {})
+        if vel.get('enabled'):
+            out['velocity'] = [sum(minmax(vel.get(k), 0.0)) / 2 for k in 'xyz']
+            out['velocityWorld'] = bool(vel.get('inWorldSpace', False))
+        force = ps.get('ForceModule', {})
+        if force.get('enabled'):
+            out['gravity'] -= sum(minmax(force.get('y'), 0.0)) / 2 / 9.81
+        col = ps.get('ColorModule', {})
+        if col.get('enabled'):
+            life = color_over_life(col.get('gradient'))
+            if life:
+                out['colorOverLife'] = life
+        size = ps.get('SizeModule', {})
+        if size.get('enabled'):
+            life = size_over_life(size.get('curve'))
+            if life:
+                out['sizeOverLife'] = life
+        r = renderer_tt or {}
+        out['render'] = {'mode': int(r.get('m_RenderMode', 0)), 'lengthScale': float(r.get('m_LengthScale', 2.0)), 'velocityScale': float(r.get('m_VelocityScale', 0.0)), 'cameraVelocityScale': float(r.get('m_CameraVelocityScale', 0.0)), 'maxSize': float(r.get('m_MaxParticleSize', 0.5))}
+        out['playOnAwake'] = bool(ps.get('playOnAwake', True))
+        out['render']['alignment'] = int(r.get('m_RenderAlignment', 0))
+        if out['render']['mode'] == 4:
+            mesh = self.mesh(r.get('m_Mesh')) if r.get('m_Mesh') else -1
+            if mesh >= 0:
+                out['render']['mesh'] = mesh
+            else:
+                out['render']['mode'] = 0
+        out['texture'], out['additive'], out['tint'] = self.particle_texture(renderer_tt, ps.get('UVModule'))
+        for module, label in (('NoiseModule', 'noise'), ('CollisionModule', 'collision'), ('SubModule', 'sub emitters'), ('TrailModule', 'trails'), ('LightsModule', 'lights'), ('ExternalForcesModule', 'external forces')):
+            if ps.get(module, {}).get('enabled'):
+                self.warnings.append(f"{entry['name']}: particle {label} not supported")
+        if out['shape']['type'] in (6, 12, 13, 14, 21, 22):
+            self.warnings.append(f"{entry['name']}: mesh/sprite particle shape drawn as a box")
+        entry['particles'] = out
+        self.particle_systems += 1
 
     def add_behaviour(self, entry: dict, co) -> None:
         try:
@@ -329,12 +897,18 @@ class Converter:
             entry['rings'] = {'prefabGo': prefab.path_id if prefab is not None else None, 'count': int(tt.get('ringCount', 10)), 'step': tt.get('ringPositionStep', 2.0), 'rotation': bool(tt.get('useRotationEffect', 0)), 'rotationEvent': int(tt.get('rotationSongEventType', 8)), 'rotationStep': tt.get('rotationStep', 5.0), 'flexy': tt.get('rotationFlexySpeed', 1.0), 'startAngle': tt.get('startupRotationAngle', 0.0), 'startStep': tt.get('startupRotationStep', 10.0)}
         elif name == 'TrackMirror':
             entry['materials'] = [self.dark_material()] * max(1, len(entry.get('materials') or []))
-            self.warnings.append(f"{entry['name']}: mirror drawn as dark floor")
+            entry['mirror'] = {'tint': color(tt.get('tintColor'))}
+            self.mirrors += 1
         elif name in ('TextMeshPro', 'TextMeshProUGUI'):
             entry.pop('mesh', None)
             entry.pop('materials', None)
             self.warnings.append(f"{entry['name']}: text skipped")
-        elif name in ('ProBuilderMesh', 'ProBuilderShape', 'PolyShape'):
+        elif name == 'SongEventHandler':
+            self.song_events.append(tt)
+        elif name == 'ProBuilderMesh':
+            if entry.get('mesh', -1) < 0:
+                entry['mesh'] = self.probuilder_mesh(tt, entry['name'])
+        elif name in ('ProBuilderShape', 'PolyShape'):
             pass
         elif name is not None:
             self.warnings.append(f"{entry['name']}: {name} not supported yet")
@@ -364,7 +938,55 @@ class Converter:
                 del r['prefabGo']
                 if idx >= 0 and self.objects[idx]['parent'] == -1:
                     self.objects[idx]['template'] = True
-        return {'format': FORMAT_VERSION, **self.info, 'meshes': self.meshes, 'materials': self.materials, 'textures': self.textures, 'objects': self.objects, 'warnings': sorted(set(self.warnings))}
+        doc = {'format': FORMAT_VERSION, **self.info, 'meshes': self.meshes, 'materials': self.materials, 'textures': self.textures, 'objects': self.objects}
+        events = self.resolve_events()
+        if events:
+            doc['events'] = events
+        animations = self.resolve_animations()
+        if animations:
+            doc['animations'] = animations
+        for o in self.objects:
+            skin = o.pop('_skin', None)
+            if skin is None:
+                continue
+            bone_gos, root_go = skin
+            o['skin'] = {'bones': [self.object_index.get(g, -1) if g else -1 for g in bone_gos], 'root': self.object_index.get(root_go, -1) if root_go else -1}
+        doc['warnings'] = sorted(set(self.warnings))
+        return doc
+
+    def target_index(self, pptr) -> tuple[int, str]:
+        o = self.obj(pptr)
+        if o is None:
+            return (-1, '')
+        if o.type.name == 'GameObject':
+            return (self.object_index.get(o.path_id, -1), 'GameObject')
+        try:
+            go = self.obj(o.read_typetree().get('m_GameObject'))
+        except Exception:
+            return (-1, o.type.name)
+        return (self.object_index.get(go.path_id, -1) if go is not None else -1, o.type.name)
+
+    def resolve_events(self) -> list[dict]:
+        supported = {('GameObject', 'SetActive'), ('ParticleSystem', 'Play'), ('ParticleSystem', 'Stop'), ('ParticleSystem', 'Clear'), ('ParticleSystem', 'Emit'), ('MeshRenderer', 'set_enabled')}
+        out = []
+        for tt in self.song_events:
+            calls = []
+            for c in ((tt.get('OnTrigger') or {}).get('m_PersistentCalls') or {}).get('m_Calls') or []:
+                if c.get('m_CallState', 2) == 0:
+                    continue
+                idx, kind = self.target_index(c.get('m_Target'))
+                method = c.get('m_MethodName', '')
+                if idx < 0:
+                    continue
+                if (kind, method) not in supported:
+                    self.warnings.append(f'song event {kind}.{method} not supported')
+                    continue
+                a = c.get('m_Arguments') or {}
+                arg = {6: bool(a.get('m_BoolArgument', 0)), 3: int(a.get('m_IntArgument', 0)), 4: float(a.get('m_FloatArgument', 0.0))}.get(c.get('m_Mode', 1))
+                calls.append({'object': idx, 'method': method, 'arg': arg})
+            if calls:
+                out.append({'type': int(tt.get('eventType', 0)), 'value': int(tt.get('value', 0)), 'any': bool(tt.get('anyValue', 0)), 'calls': calls})
+        return out
 
 def quat_matrix(q):
     x, y, z, w = q
@@ -423,8 +1045,20 @@ def merge_static(doc) -> int:
         p = o['parent']
         world[i] = (world[p] if p >= 0 else np.eye(4)) @ local_matrix(o)
     dynamic = set()
+    for ev in doc.get('events', []):
+        for c in ev['calls']:
+            dynamic.update(subtree(objs, c['object']))
+    for anim in doc.get('animations', []):
+        for tr in anim['tracks']:
+            dynamic.update(subtree(objs, tr['object']))
     for i, o in enumerate(objs):
-        if o.get('tube') or o.get('rings') or o.get('template') or (not o.get('active', True)):
+        if 'skin' in o:
+            dynamic.add(i)
+            for b in o['skin']['bones'] + [o['skin']['root']]:
+                if b >= 0:
+                    dynamic.update(subtree(objs, b))
+    for i, o in enumerate(objs):
+        if o.get('tube') or o.get('rings') or o.get('template') or o.get('mirror') or (not o.get('active', True)):
             dynamic.update(subtree(objs, i))
         r = o.get('rings')
         if r and r.get('prefab', -1) >= 0:
@@ -498,12 +1132,15 @@ def merge_static(doc) -> int:
     return merged_objects
 
 def prune_meshes(doc) -> None:
-    used = sorted({o['mesh'] for o in doc['objects'] if o.get('mesh', -1) >= 0})
+    rendered = [o['particles']['render'] for o in doc['objects'] if 'mesh' in o.get('particles', {}).get('render', {})]
+    used = sorted({o['mesh'] for o in doc['objects'] if o.get('mesh', -1) >= 0} | {r['mesh'] for r in rendered})
     remap = {old: new for new, old in enumerate(used)}
     doc['meshes'] = [doc['meshes'][i] for i in used]
     for o in doc['objects']:
         if o.get('mesh', -1) >= 0:
             o['mesh'] = remap[o['mesh']]
+    for r in rendered:
+        r['mesh'] = remap[r['mesh']]
 
 def prune_materials(doc) -> None:
     used = sorted({m for o in doc['objects'] for m in o.get('materials') or [] if m >= 0})
@@ -512,11 +1149,14 @@ def prune_materials(doc) -> None:
     for o in doc['objects']:
         if o.get('materials'):
             o['materials'] = [remap.get(m, -1) for m in o['materials']]
-    tex = sorted({m['texture'] for m in doc['materials'] if m['texture'] >= 0})
+    particles = [o['particles'] for o in doc['objects'] if 'particles' in o]
+    tex = sorted({m['texture'] for m in doc['materials'] if m['texture'] >= 0} | {p['texture'] for p in particles if p['texture'] >= 0})
     tremap = {old: new for new, old in enumerate(tex)}
     doc['textures'] = [doc['textures'][i] for i in tex]
     for m in doc['materials']:
         m['texture'] = tremap.get(m['texture'], -1)
+    for p in particles:
+        p['texture'] = tremap.get(p['texture'], -1)
 
 def decimate_mesh(m, ratio: float) -> None:
     import pyfqmr
@@ -561,7 +1201,7 @@ def decimate_to_budget(doc, budget: int) -> None:
             return
         ratio = budget / total * 0.97
         for m in doc['meshes']:
-            if mesh_tris(m) > 64:
+            if mesh_tris(m) > 64 and 'bw' not in m:
                 decimate_mesh(m, ratio)
 
 def serialize(doc, max_texture: int) -> tuple[dict, bytes]:
@@ -577,6 +1217,10 @@ def serialize(doc, max_texture: int) -> tuple[dict, bytes]:
         if m['c'] is not None:
             e['colors'] = blob.add(np.ascontiguousarray(m['c'], '<f4').tobytes())
         e['submeshes'] = [blob.add(np.ascontiguousarray(s, '<u4').tobytes()) + [int(len(s))] for s in m['subs']]
+        if 'bw' in m:
+            e['boneWeights'] = blob.add(np.ascontiguousarray(m['bw'], '<f4').tobytes())
+            e['boneIndices'] = blob.add(np.ascontiguousarray(m['bi'], '<i4').tobytes())
+            e['bindposes'] = blob.add(np.ascontiguousarray(m['bind'], '<f4').tobytes())
         meshes.append(e)
     out['meshes'] = meshes
     textures = []
@@ -589,6 +1233,26 @@ def serialize(doc, max_texture: int) -> tuple[dict, bytes]:
         img.save(buf, format='PNG', optimize=True)
         textures.append({'name': t['name'], 'png': blob.add(buf.getvalue()), 'w': img.width, 'h': img.height})
     out['textures'] = textures
+    anims = []
+    for a in doc.get('animations', []):
+        tracks = []
+        for tr in a['tracks']:
+            e = {'object': tr['object']}
+            for k in ('pos', 'rot', 'scale', 'active', 'renderer'):
+                if k not in tr:
+                    continue
+                values, keys = tr[k]
+                if k == 'rot':
+                    data = np.ascontiguousarray(np.round(np.clip(values, -1, 1) * 32767), '<i2')
+                else:
+                    data = np.ascontiguousarray(values, '<f4')
+                e[k] = blob.add(data.tobytes()) + [int(len(values))]
+                e[k + 'Keys'] = blob.add(np.ascontiguousarray(keys, '<u2').tobytes()) + [int(len(keys))]
+            tracks.append(e)
+        anims.append({**a, 'tracks': tracks})
+    if anims:
+        out['animations'] = anims
+    out['objects'] = [{k: v for k, v in o.items() if k != '_go'} for o in doc['objects']]
     return (out, bytes(blob.buf))
 
 def write_qplat(path: Path, doc: dict, blob: bytes) -> None:
@@ -626,6 +1290,8 @@ def main() -> None:
     print(f"{out['name']!r} by {out['author']!r} -> {dst.name} ({dst.stat().st_size // 1024} KB)")
     print(f"  triangles {before['triangles']:,} -> {after['triangles']:,}   draw calls {before['drawCalls']:,} -> {after['drawCalls']:,}   ({merged} objects merged)")
     print(f"  {len(out['materials'])} materials, {len(out['textures'])} textures (max {args.max_texture}px), {sum((1 for o in out['objects'] if 'tube' in o))} tube lights, {sum((1 for o in out['objects'] if 'rings' in o))} ring sets")
+    if conv.particle_systems or conv.mirrors:
+        print(f'  {conv.particle_systems} particle systems, {conv.mirrors} mirrors')
     print('  shaders:', ', '.join(sorted(conv.shaders_seen)) or '-')
     if after['triangles'] > args.budget:
         print(f"  WARNING: still {after['triangles']:,} triangles, over the {args.budget:,} budget")

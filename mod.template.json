@@ -4,7 +4,7 @@
   "name": "${mod_name}",
   "id": "${mod_id}",
   "author": "rune",
-  "version": "0.9.0",
+  "version": "2.1.2",
   "packageId": "com.beatgames.beatsaber",
   "packageVersion": "1.40.8_7379",
   "description": "hides the environment so you play in empty black space. notes, walls, sabers and hud stay. also loads converted custom platforms (.qplat).",

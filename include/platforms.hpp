@@ -22,6 +22,7 @@ struct KeepParts {
 KeepParts PlatformKeeps();
 void OnLightEvent(int eventType, int value, float brightness, UnityEngine::Color normal, UnityEngine::Color highlight);
 void OnRingSpawnerEvent(int eventType);
+void OnSongEvent(int eventType, int value);
 void OnRingEffect(float angle, float step);
 void UpdatePlatform();
 

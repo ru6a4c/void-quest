@@ -62,6 +62,7 @@ void colorsFor(int value, Color &normal, Color &highlight) {
 }
 
 void dispatch(const MapEvent &e) {
+  OnSongEvent(e.type, e.value);
   if (e.type == kBoostEvent) {
     boost = e.value == 1;
     return;

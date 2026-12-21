@@ -8,6 +8,9 @@
 #include "GlobalNamespace/ColorType.hpp"
 #include "GlobalNamespace/LightSwitchEventEffect.hpp"
 #include "GlobalNamespace/MainCameraCullingMask.hpp"
+#include "GlobalNamespace/SceneType.hpp"
+#include "GlobalNamespace/SettingsApplicatorSO.hpp"
+#include "BeatSaber/Settings/Settings.hpp"
 #include "GlobalNamespace/ToneMapping.hpp"
 #include "GlobalNamespace/TrackLaneRingsRotationEffect.hpp"
 #include "UnityEngine/SceneManagement/LoadSceneMode.hpp"
@@ -17,12 +20,31 @@
 #include "main.hpp"
 #include "platforms.hpp"
 #include "pulse.hpp"
+#include "settings.hpp"
 
 MAKE_HOOK_MATCH(SceneManager_Internal_SceneLoaded,
                 &UnityEngine::SceneManagement::SceneManager::Internal_SceneLoaded, void,
                 UnityEngine::SceneManagement::Scene scene, UnityEngine::SceneManagement::LoadSceneMode mode) {
   SceneManager_Internal_SceneLoaded(scene, mode);
   voidenv::OnSceneLoaded(scene);
+}
+
+MAKE_HOOK_MATCH(SettingsApplicatorSO_ApplyGraphicSettings, &GlobalNamespace::SettingsApplicatorSO::ApplyGraphicSettings, void,
+                GlobalNamespace::SettingsApplicatorSO *self, ByRef<BeatSaber::Settings::Settings> settings,
+                GlobalNamespace::SceneType sceneType) {
+  const voidenv::Settings &cfg = voidenv::CurrentSettings().Get();
+  if (sceneType != GlobalNamespace::SceneType::Game || !cfg.enabled || (!cfg.gameBloom && cfg.antiAliasing == 0)) {
+    SettingsApplicatorSO_ApplyGraphicSettings(self, settings, sceneType);
+    return;
+  }
+  BeatSaber::Settings::Settings copy = settings.heldRef;
+  if (cfg.gameBloom) {
+    copy.quality.mainEffect = BeatSaber::Settings::QualitySettings_MainEffectOption::Game;
+    copy.quality.bloom = BeatSaber::Settings::QualitySettings_BloomQuality::Game;
+  }
+  if (cfg.antiAliasing > 0) copy.quality.antiAliasingLevel = voidenv::kAntiAliasLevels[cfg.antiAliasing];
+  PaperLogger.info("song graphics: bloom={} antiAliasing={}x", cfg.gameBloom, copy.quality.antiAliasingLevel);
+  SettingsApplicatorSO_ApplyGraphicSettings(self, ByRef<BeatSaber::Settings::Settings>(copy), sceneType);
 }
 
 MAKE_HOOK_MATCH(MainCameraCullingMask_Start, &GlobalNamespace::MainCameraCullingMask::Start, void,
@@ -81,6 +103,7 @@ namespace voidenv {
 void InstallHooks() {
   INSTALL_HOOK(PaperLogger, SceneManager_Internal_SceneLoaded);
   INSTALL_HOOK(PaperLogger, MainCameraCullingMask_Start);
+  INSTALL_HOOK(PaperLogger, SettingsApplicatorSO_ApplyGraphicSettings);
   INSTALL_HOOK(PaperLogger, BloomPrePassRendererSO_SetDataToShaders);
   INSTALL_HOOK(PaperLogger, BeatmapCallbacksController_ManualUpdate);
   INSTALL_HOOK(PaperLogger, ColorManager_ColorForType);

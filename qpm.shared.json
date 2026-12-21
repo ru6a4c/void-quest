@@ -7,7 +7,7 @@
     "info": {
       "name": "Void",
       "id": "Void",
-      "version": "0.1.0",
+      "version": "2.1.2",
       "url": null,
       "additionalData": {
         "overrideSoName": "libVoid.so",
